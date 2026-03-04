@@ -1,0 +1,11 @@
+with-expecter: true
+dir: "mocks"
+packages:
+  github.com/biaenergy/bia-go-template-mvc/internal/repositories:
+    config:
+      all: true
+      outpkg: mocks
+  github.com/biaenergy/bia-go-template-mvc/internal/services/user:
+    config:
+      all: true
+      outpkg: mocks

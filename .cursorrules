@@ -1,0 +1,717 @@
+# BIA Go Template MVC - Cursor Rules
+
+Este archivo define las reglas y mejores prácticas para mantener la consistencia y calidad del código en proyectos basados en este template.
+
+## 🎯 Principios Fundamentales
+
+1. **Arquitectura MVC Limpia**: Mantener separación estricta entre capas
+2. **Domain-Driven Design**: Entity (dominio) separado de Model (base de datos)
+3. **CRUD Genérico Primero**: Usar `bia-commons-go` antes de código custom
+4. **Testing Obligatorio**: Cobertura mínima del 80% en módulos core
+5. **Documentación Clara**: Código auto-documentado con comentarios útiles
+
+## 📦 Dependencias
+
+### bia-commons-go - SIEMPRE usar la última versión
+
+```bash
+# Verificar última versión
+go get -u github.com/biaenergy/bia-commons-go
+
+# Actualizar
+go mod tidy
+```
+
+**Versión actual recomendada**: `v1.23.0` (o superior)
+
+### Paquetes de bia-commons-go a Priorizar
+
+Antes de implementar algo nuevo, verifica si existe en `bia-commons-go`:
+
+1. **Base de Datos**
+   - `bia-commons-go/postgresql/v2` - Cliente PostgreSQL con migraciones
+   - `bia-commons-go/orm/crud` - CRUD genérico
+   - `bia-commons-go/orm/search` - Sistema de búsqueda con filtros
+   - `bia-commons-go/orm/pagination` - Paginación automática
+
+2. **Caché**
+   - `bia-commons-go/cache/v2` - Sistema de caché genérico
+   - `bia-commons-go/redis/v2` - Cliente Redis
+
+3. **Mensajería**
+   - `bia-commons-go/kafka` - Producer/Consumer Kafka
+
+4. **HTTP**
+   - `bia-commons-go/gin` - Router con middlewares estándar
+   - `bia-commons-go/gin/errors` - Manejo de errores HTTP
+   - `bia-commons-go/gin/pagination` - Respuestas paginadas
+
+5. **Utilidades**
+   - `bia-commons-go/context` - Context management con tracing
+   - `bia-commons-go/tracing` - DataDog APM
+   - `bia-commons-go/logger` - Logging estructurado
+   - `bia-commons-go/config` - Configuración desde YAML/ENV
+
+## 🏗️ Estructura y Convenciones
+
+### 1. Models (Base de Datos)
+
+**SIEMPRE** embeds `crud.DefaultModel` en modelos GORM:
+
+```go
+package models
+
+import "github.com/biaenergy/bia-commons-go/orm/crud"
+
+// ✅ CORRECTO
+type UserModel struct {
+    crud.DefaultModel  // Incluye: ID, UUID, timestamps, soft delete, audit
+    
+    Email  string `gorm:"uniqueIndex;not null"`
+    Name   string `gorm:"not null"`
+    Active bool   `gorm:"default:true"`
+}
+
+func (UserModel) TableName() string { return "users" }
+
+// Implementar conversión Entity <-> Model
+func (m *UserModel) ToDomain() entities.UserEntity { /* ... */ }
+func (m *UserModel) FromDomain(e entities.UserEntity) { /* ... */ }
+```
+
+**❌ INCORRECTO** - No crear campos manualmente:
+
+```go
+// ❌ NO HACER ESTO
+type UserModel struct {
+    ID        uint `gorm:"primarykey"`  // Ya incluido en DefaultModel
+    CreatedAt time.Time                 // Ya incluido en DefaultModel
+    // ...
+}
+```
+
+### 2. Entities (Dominio)
+
+Entidades puras sin dependencias de frameworks:
+
+```go
+package entities
+
+import (
+    "time"
+    "github.com/google/uuid"
+)
+
+// ✅ CORRECTO - Entidad pura
+type UserEntity struct {
+    ID        int
+    UUID      uuid.UUID
+    Email     string
+    Name      string
+    Active    bool
+    CreatedAt time.Time
+    UpdatedAt time.Time
+    DeletedAt *time.Time
+    CreatedBy *string
+    UpdatedBy *string
+    DeletedBy *string
+}
+
+// Sin métodos de BD
+// Sin tags de GORM
+// Sin dependencias de infraestructura
+```
+
+### 3. Repositories
+
+**SIEMPRE** embeds `crud.CRUDRepository`:
+
+```go
+package repositories
+
+import (
+    "context"
+    "github.com/biaenergy/bia-commons-go/orm/crud"
+    "github.com/biaenergy/bia-go-template-mvc/internal/entities"
+    "github.com/biaenergy/bia-go-template-mvc/internal/models"
+    "gorm.io/gorm"
+)
+
+// ✅ CORRECTO - Embeds CRUD genérico
+type UserRepository interface {
+    crud.CRUDRepository[entities.UserEntity, int, *models.UserModel]
+    
+    // Métodos custom SOLO si no están cubiertos por CRUD genérico
+    GetByEmail(ctx context.Context, email string) (entities.UserEntity, error)
+    GetActiveUsers(ctx context.Context, limit int) ([]entities.UserEntity, error)
+}
+
+type userRepositoryImpl struct {
+    crud.CRUDRepository[entities.UserEntity, int, *models.UserModel]
+    db *gorm.DB
+}
+
+func NewUserRepository(db *gorm.DB) UserRepository {
+    return &userRepositoryImpl{
+        CRUDRepository: crud.NewCRUDRepository[entities.UserEntity, int, *models.UserModel](db),
+        db:             db,
+    }
+}
+```
+
+**Métodos del CRUD Genérico Disponibles**:
+- `Create(ctx, entity)` - Crear
+- `Update(ctx, entity)` - Actualizar
+- `UpdateFields(ctx, id, fields)` - Actualizar campos específicos
+- `Delete(ctx, entity)` - Eliminar (soft delete)
+- `FindByID(ctx, id)` - Buscar por ID
+- `FindAll(ctx)` - Buscar todos
+- `Search(ctx, filters)` - Búsqueda con filtros
+- `Count(ctx)` - Contar registros
+
+**Solo implementa métodos custom cuando**:
+1. La query es muy específica del dominio
+2. Requiere joins complejos
+3. Necesita lógica SQL especializada
+
+Ver [CUSTOM_REPOSITORY_PATTERNS.md](./CUSTOM_REPOSITORY_PATTERNS.md) para patrones.
+
+### 4. Services
+
+Lógica de negocio con:
+- Validaciones
+- Coordinación de repositorios
+- Caché
+- Eventos (Kafka)
+- Transacciones
+
+```go
+package user
+
+import (
+    "context"
+    cacheV2 "github.com/biaenergy/bia-commons-go/cache/v2"
+    "github.com/biaenergy/bia-commons-go/kafka"
+    "github.com/biaenergy/bia-commons-go/orm/pagination"
+    "github.com/biaenergy/bia-commons-go/orm/search"
+    "github.com/biaenergy/bia-commons-go/tracing"
+)
+
+type UserService interface {
+    // CRUD básico
+    Create(ctx context.Context, req request.CreateUserRequest) (entities.UserEntity, error)
+    Update(ctx context.Context, id int, req request.UpdateUserRequest) (entities.UserEntity, error)
+    Delete(ctx context.Context, id int) error
+    GetByID(ctx context.Context, id int) (entities.UserEntity, error)
+    
+    // Búsqueda con filtros
+    Search(ctx context.Context, filters search.FiltersBodyPayload) (pagination.PaginatedResults[entities.UserEntity], error)
+    
+    // Métodos de negocio custom
+    GetByEmail(ctx context.Context, email string) (entities.UserEntity, error)
+}
+
+type userServiceImpl struct {
+    repository    repositories.UserRepository
+    cache         cacheV2.CacheService
+    kafkaProducer *kafka.Client
+    config        *config.Config
+}
+
+// ✅ Siempre usar tracing
+func (_self *userServiceImpl) GetByID(ctx context.Context, id int) (entities.UserEntity, error) {
+    ctx, span := tracing.StartSpan(ctx, "service.User.GetByID")
+    defer span.End()
+    
+    // Intentar desde caché
+    cacheKey := fmt.Sprintf("user:%d", id)
+    var cached entities.UserEntity
+    if err := _self.cache.GetGeneric(ctx, cacheKey, &cached); err == nil {
+        return cached, nil
+    }
+    
+    // Buscar en BD usando CRUD genérico
+    user, err := _self.repository.FindByID(ctx, id)
+    if err != nil {
+        return entities.UserEntity{}, errors.ErrUserNotFound
+    }
+    
+    // Guardar en caché
+    _ = _self.cache.SetGeneric(ctx, cacheKey, user, 5*time.Minute)
+    
+    return user, nil
+}
+```
+
+### 5. Controllers
+
+Controladores REST con Gin:
+
+```go
+package rest
+
+import (
+    "net/http"
+    "strconv"
+    
+    contextBia "github.com/biaenergy/bia-commons-go/context"
+    commonsApiErrors "github.com/biaenergy/bia-commons-go/gin/errors"
+    "github.com/biaenergy/bia-commons-go/orm/search"
+    "github.com/biaenergy/bia-commons-go/tracing"
+    "github.com/gin-gonic/gin"
+)
+
+type UserController struct {
+    service user.UserService
+}
+
+// ✅ Siempre usar RequestContext y tracing
+func (_self *UserController) GetByID(ginCtx *gin.Context) {
+    ctx := contextBia.RequestContext(ginCtx)
+    ctx, span := tracing.StartSpan(ctx, "rest.UserController.GetByID")
+    defer span.End()
+    
+    // Validar parámetros
+    id, err := strconv.Atoi(ginCtx.Param("id"))
+    if err != nil {
+        apiError := commonsApiErrors.NewBadRequest("Invalid ID")
+        ginCtx.JSON(apiError.Status, apiError)
+        return
+    }
+    
+    // Llamar al servicio
+    user, err := _self.service.GetByID(ctx, id)
+    if err != nil {
+        apiError := mappers.MapAPIError(err)  // Mapeo de errores
+        ginCtx.JSON(apiError.Status, apiError)
+        return
+    }
+    
+    // Mapear a response
+    response := mappers.EntityToResponse(user)
+    ginCtx.JSON(http.StatusOK, response)
+}
+
+// ✅ Search con filtros dinámicos
+func (_self *UserController) Search(ginCtx *gin.Context) {
+    ctx := contextBia.RequestContext(ginCtx)
+    ctx, span := tracing.StartSpan(ctx, "rest.UserController.Search")
+    defer span.End()
+    
+    var filters search.FiltersBodyPayload
+    if err := ginCtx.ShouldBindJSON(&filters); err != nil {
+        apiError := commonsApiErrors.NewBadRequest("Invalid filters")
+        ginCtx.JSON(apiError.Status, apiError)
+        return
+    }
+    
+    // Validar filtros
+    if err := filters.Validate(); err != nil {
+        apiError := commonsApiErrors.NewBadRequest(err.Error())
+        ginCtx.JSON(apiError.Status, apiError)
+        return
+    }
+    
+    result, err := _self.service.Search(ctx, filters)
+    if err != nil {
+        apiError := mappers.MapAPIError(err)
+        ginCtx.JSON(apiError.Status, apiError)
+        return
+    }
+    
+    // Convertir resultados
+    responses := make([]response.UserResponse, len(result.Results))
+    for i, u := range result.Results {
+        responses[i] = mappers.EntityToResponse(u)
+    }
+    
+    ginCtx.JSON(http.StatusOK, gin.H{
+        "results": responses,
+        "metadata": result.Metadata,
+    })
+}
+```
+
+### 6. Router
+
+Usar `bia-commons-go/gin` para router con middlewares:
+
+```go
+package router
+
+import (
+    ginRouter "github.com/biaenergy/bia-commons-go/gin"
+    "github.com/gin-gonic/gin"
+)
+
+func SetupRouter(cfg *RouterConfig) *gin.Engine {
+    // ✅ Usar CreateRouter de commons (incluye middlewares estándar)
+    router, _, _, publicGroup := ginRouter.CreateRouter(ginRouter.BiaRouterConfig{
+        Production:           cfg.Config.App.Env == "production",
+        DiscardDefaultWriter: false,
+        PrefixPath:           cfg.Config.API.BasePath,
+        SkipPaths:            []string{},
+        SkipPathsAPM:         []string{},
+    })
+    
+    // Middlewares incluidos automáticamente:
+    // - Request ID
+    // - Logger
+    // - Recovery
+    // - CORS
+    // - APM Tracing
+    // - Health endpoint (/health)
+    
+    // Swagger
+    if cfg.Config.API.SwaggerEnabled {
+        router.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
+    }
+    
+    // Rutas de negocio
+    users := publicGroup.Group("/users")
+    {
+        users.POST("", cfg.UserController.Create)
+        users.GET("", cfg.UserController.GetAll)
+        users.GET("/:id", cfg.UserController.GetByID)
+        users.POST("/search", cfg.UserController.Search)
+        users.PUT("/:id", cfg.UserController.Update)
+        users.DELETE("/:id", cfg.UserController.Delete)
+    }
+    
+    return router
+}
+```
+
+### 7. Migraciones
+
+SQL puro en `migrations/`:
+
+```sql
+-- migrations/000001_create_users_table.up.sql
+CREATE TABLE IF NOT EXISTS users (
+    id BIGSERIAL PRIMARY KEY,
+    uuid UUID NOT NULL DEFAULT gen_random_uuid(),
+    
+    -- Campos de negocio
+    email VARCHAR(255) NOT NULL UNIQUE,
+    name VARCHAR(255) NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    
+    -- Campos de crud.DefaultModel
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    deleted_at TIMESTAMP WITH TIME ZONE,
+    created_by VARCHAR(255),
+    updated_by VARCHAR(255),
+    deleted_by VARCHAR(255)
+);
+
+-- Índices
+CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
+CREATE INDEX IF NOT EXISTS idx_users_deleted_at ON users (deleted_at);
+```
+
+**Las migraciones se ejecutan automáticamente** al iniciar la app gracias a `bia-commons-go/postgresql/v2`.
+
+## 🧪 Testing
+
+### Cobertura Mínima
+
+- **Services**: 80%+
+- **Repositories**: 80%+
+- **Mappers**: 90%+
+- **Controllers**: 70%+
+
+### Generar Mocks
+
+```bash
+make mock
+```
+
+Los mocks se generan en `./mocks/` usando Mockery.
+
+### Estructura de Tests
+
+```go
+package user
+
+import (
+    "context"
+    "testing"
+    
+    "github.com/stretchr/testify/assert"
+    "github.com/stretchr/testify/mock"
+)
+
+// Test con patrón AAA (Arrange-Act-Assert)
+func TestUserService_Create_Success(t *testing.T) {
+    // Arrange
+    mockRepo := new(MockUserRepository)
+    mockCache := new(MockCacheService)
+    service := NewUserService(mockRepo, mockCache, nil, testConfig)
+    
+    req := request.CreateUserRequest{
+        Email: "test@example.com",
+        Name:  "Test User",
+    }
+    
+    expectedUser := entities.UserEntity{
+        ID:    1,
+        Email: req.Email,
+        Name:  req.Name,
+    }
+    
+    mockRepo.On("GetByEmail", mock.Anything, req.Email).Return(entities.UserEntity{}, errors.New("not found"))
+    mockRepo.On("Create", mock.Anything, mock.Anything).Return(expectedUser, nil)
+    
+    // Act
+    result, err := service.Create(context.Background(), req)
+    
+    // Assert
+    assert.NoError(t, err)
+    assert.Equal(t, expectedUser.Email, result.Email)
+    mockRepo.AssertExpectations(t)
+}
+```
+
+### Tests Obligatorios
+
+Para cada nueva funcionalidad, crear tests de:
+
+1. **Caso exitoso** (happy path)
+2. **Validación de entrada** (errores de parámetros)
+3. **Errores de dependencias** (BD, caché, etc.)
+4. **Casos límite** (empty, null, edge cases)
+
+## 📝 Documentación
+
+### Comentarios en Código
+
+```go
+// ✅ CORRECTO - Comentario útil
+// GetActiveUsers retrieves all active users ordered by creation date
+// Returns up to 'limit' users. Uses cache with 5 minute TTL.
+func (r *userRepositoryImpl) GetActiveUsers(ctx context.Context, limit int) ([]entities.UserEntity, error) {
+    // ...
+}
+
+// ❌ INCORRECTO - Comentario obvio
+// GetActiveUsers gets active users
+func (r *userRepositoryImpl) GetActiveUsers(ctx context.Context, limit int) ([]entities.UserEntity, error) {
+    // ...
+}
+```
+
+### Swagger/OpenAPI
+
+Agregar anotaciones Swagger en controllers:
+
+```go
+// Create creates a new user
+// @Summary Create user
+// @Description Creates a new user in the system
+// @Tags users
+// @Accept json
+// @Produce json
+// @Param user body request.CreateUserRequest true "User data"
+// @Success 201 {object} response.UserResponse
+// @Failure 400 {object} commonsApiErrors.APIError
+// @Failure 500 {object} commonsApiErrors.APIError
+// @Router /users [post]
+func (_self *UserController) Create(ginCtx *gin.Context) {
+    // ...
+}
+```
+
+Generar docs:
+
+```bash
+make swagger
+```
+
+## 🚨 Errores Comunes a Evitar
+
+### ❌ NO usar GORM directamente en Services
+
+```go
+// ❌ INCORRECTO
+func (s *userService) GetByID(ctx context.Context, id int) error {
+    var user models.UserModel
+    s.db.First(&user, id)  // NO usar DB directamente
+}
+
+// ✅ CORRECTO
+func (s *userService) GetByID(ctx context.Context, id int) error {
+    user, err := s.repository.FindByID(ctx, id)  // Usar repositorio
+}
+```
+
+### ❌ NO crear campos manualmente si están en DefaultModel
+
+```go
+// ❌ INCORRECTO
+type UserModel struct {
+    ID        uint      `gorm:"primarykey"`
+    CreatedAt time.Time
+    UpdatedAt time.Time
+    // ...
+}
+
+// ✅ CORRECTO
+type UserModel struct {
+    crud.DefaultModel  // Ya incluye ID, timestamps, soft delete, audit
+    // Solo campos de negocio
+}
+```
+
+### ❌ NO implementar CRUD manualmente
+
+```go
+// ❌ INCORRECTO
+func (r *userRepository) Create(ctx context.Context, user entities.UserEntity) error {
+    model := &models.UserModel{}
+    model.FromDomain(user)
+    return r.db.Create(model).Error
+}
+
+// ✅ CORRECTO - Usar CRUD genérico
+type UserRepository interface {
+    crud.CRUDRepository[entities.UserEntity, int, *models.UserModel]
+    // Create ya está incluido
+}
+```
+
+### ❌ NO olvidar RequestContext y Tracing
+
+```go
+// ❌ INCORRECTO
+func (_self *UserController) GetByID(ginCtx *gin.Context) {
+    user, err := _self.service.GetByID(context.Background(), id)  // Sin context
+}
+
+// ✅ CORRECTO
+func (_self *UserController) GetByID(ginCtx *gin.Context) {
+    ctx := contextBia.RequestContext(ginCtx)
+    ctx, span := tracing.StartSpan(ctx, "rest.UserController.GetByID")
+    defer span.End()
+    user, err := _self.service.GetByID(ctx, id)
+}
+```
+
+### ❌ NO mezclar Entity y Model
+
+```go
+// ❌ INCORRECTO
+func (s *userService) Create(req request.CreateUserRequest) (*models.UserModel, error) {
+    return s.repository.Create(...)  // Devolver Model
+}
+
+// ✅ CORRECTO
+func (s *userService) Create(req request.CreateUserRequest) (entities.UserEntity, error) {
+    return s.repository.Create(...)  // Devolver Entity
+}
+```
+
+## 🔄 Flujo de Trabajo
+
+### Para Agregar una Nueva Funcionalidad
+
+1. ✅ **Buscar en `bia-commons-go` primero**
+   - ¿Ya existe algo similar?
+   - ¿Puedo usar CRUD genérico?
+   - ¿Hay utilidades que pueda reutilizar?
+
+2. ✅ **Crear migración SQL**
+   - Archivo `.up.sql` y `.down.sql`
+   - Incluir campos de `crud.DefaultModel`
+   - Agregar índices necesarios
+
+3. ✅ **Crear Entity (dominio)**
+   - Sin dependencias de frameworks
+   - Solo lógica de negocio
+
+4. ✅ **Crear Model (BD)**
+   - Embeds `crud.DefaultModel`
+   - Implementar `ToDomain()` y `FromDomain()`
+   - Definir `TableName()`
+
+5. ✅ **Crear Repository**
+   - Embeds `crud.CRUDRepository`
+   - Solo métodos custom necesarios
+
+6. ✅ **Crear Service**
+   - Lógica de negocio
+   - Caché si aplica
+   - Eventos si aplica
+
+7. ✅ **Crear Controller**
+   - Validación de entrada
+   - Llamadas a service
+   - Mapeo a response
+
+8. ✅ **Crear Tests**
+   - Service tests (80%+)
+   - Repository tests (80%+)
+   - Controller tests (70%+)
+
+9. ✅ **Generar Swagger**
+   ```bash
+   make swagger
+   ```
+
+10. ✅ **Verificar cobertura**
+    ```bash
+    make test-coverage
+    ```
+
+## 🔍 Code Review Checklist
+
+Antes de hacer commit, verificar:
+
+- [ ] ¿Usé la última versión de `bia-commons-go`?
+- [ ] ¿Verifiqué si existe algo similar en commons?
+- [ ] ¿Model embeds `crud.DefaultModel`?
+- [ ] ¿Repository embeds `crud.CRUDRepository`?
+- [ ] ¿Separé Entity de Model correctamente?
+- [ ] ¿Usé `RequestContext` y tracing en controller?
+- [ ] ¿Usé tracing en service y repository?
+- [ ] ¿Manejé errores con tipos custom?
+- [ ] ¿Implementé caché si aplica?
+- [ ] ¿Agregué tests con 80%+ cobertura?
+- [ ] ¿Generé mocks actualizados?
+- [ ] ¿Agregué comentarios útiles?
+- [ ] ¿Actualicé Swagger docs?
+- [ ] ¿El código compila sin warnings?
+- [ ] ¿Los tests pasan?
+
+## 📚 Referencias
+
+- [GENERIC_CRUD.md](./GENERIC_CRUD.md) - Guía del CRUD genérico
+- [CUSTOM_REPOSITORY_PATTERNS.md](./CUSTOM_REPOSITORY_PATTERNS.md) - Patrones custom
+- [EXAMPLES.md](./EXAMPLES.md) - Ejemplos prácticos
+- [TEST_COVERAGE.md](./TEST_COVERAGE.md) - Guía de testing
+- [bia-commons-go](https://github.com/biaenergy/bia-commons-go) - Biblioteca común
+
+## 🎯 Resumen de Comandos Esenciales
+
+```bash
+# Desarrollo
+make dev                # Hot reload
+make test               # Tests
+make test-coverage      # Coverage report
+make lint               # Linter
+make swagger            # Generar docs
+make mock               # Generar mocks
+
+# Docker
+make docker-up          # Levantar servicios
+make docker-down        # Detener servicios
+
+# Commons
+go get -u github.com/biaenergy/bia-commons-go
+go mod tidy
+```
+
+---
+
+**Recuerda**: Cuando dudes, busca primero en `bia-commons-go`. La consistencia y reutilización son clave para mantener un código de calidad.
